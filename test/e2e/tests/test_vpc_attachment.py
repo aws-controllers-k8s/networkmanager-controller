@@ -41,6 +41,9 @@ DELETE_POLL_SECONDS = 10
 MODIFY_WAIT_AFTER_SECONDS = 20
 TAG_WAIT_PERIODS = 120
 TAG_POLL_SECONDS = 5
+TRANSITION_WAIT_PERIODS = 30
+TRANSITION_POLL_SECONDS = 2
+INITIAL_TAGS = [{"key": "initialtagkey", "value": "initialtagvalue"}]
 
 
 def wait_for_attachment_tags(
@@ -120,12 +123,26 @@ def simple_vpc_attachment(networkmanager_client):
         )
 
 
+def assert_not_terminal(ref):
+    condition = k8s.get_resource_condition(ref, "ACK.Terminal")
+    assert condition is None or condition.get("status") != "True", condition
+
+
+def wait_for_attachment_not_available(networkmanager_client, attachment_id):
+    for _ in range(TRANSITION_WAIT_PERIODS):
+        state = networkmanager_client.get_vpc_attachment(
+            AttachmentId=attachment_id,
+        )["VpcAttachment"]["Attachment"]["State"]
+        if state != "AVAILABLE":
+            return state
+        time.sleep(TRANSITION_POLL_SECONDS)
+    LOGGER.info("Attachment %s stayed AVAILABLE during the update", attachment_id)
+    return None
+
+
 @service_marker
 @pytest.mark.canary
 class TestVPCAttachment:
-    @pytest.mark.resource_data(
-        {"tag_key": "initialtagkey", "tag_value": "initialtagvalue"}
-    )
     def test_crud(self, networkmanager_client, simple_vpc_attachment):
         """Exercises the complete VpcAttachment lifecycle sequentially.
 
@@ -154,9 +171,48 @@ class TestVPCAttachment:
             actual=vpc_attachment["Attachment"]["Tags"],
         )
 
+        # A non-tag update must not clear spec.tags or the AWS tags, because
+        # the UpdateVpcAttachment response omits attachment tags.
+        k8s.patch_custom_resource(ref, {"spec": {"options": {"dnsSupport": False}}})
+        time.sleep(MODIFY_WAIT_AFTER_SECONDS)
+        assert k8s.wait_on_condition(ref, "ACK.ResourceSynced", "True", wait_periods=10)
+        assert_not_terminal(ref)
+
+        vpc_attachment = networkmanager_validator.get_vpc_attachment(attachment_id)
+        assert vpc_attachment["Options"]["DnsSupport"] is False
+        assert vpc_attachment["Options"]["ApplianceModeSupport"] is False
+        assert vpc_attachment["Options"]["Ipv6Support"] is False
+        assert vpc_attachment["Options"]["SecurityGroupReferencingSupport"] is True
+        assert k8s.get_resource(ref)["spec"]["tags"] == INITIAL_TAGS
+        tags.assert_equal_without_ack_tags(
+            expected={"initialtagkey": "initialtagvalue"},
+            actual=vpc_attachment["Attachment"]["Tags"],
+        )
+
+        # UpdateVpcAttachment models subnet membership as exact additions and
+        # removals. Adding SubnetArn2 must preserve SubnetArn1. A second update
+        # sent while the attachment is updating must requeue, not go Terminal.
+        updates = {
+            "spec": {"subnetARNs": [resources.SubnetArn1, resources.SubnetArn2]},
+        }
+        k8s.patch_custom_resource(ref, updates)
+        wait_for_attachment_not_available(networkmanager_client, attachment_id)
+        k8s.patch_custom_resource(ref, {"spec": {"options": {"dnsSupport": True}}})
+        assert_not_terminal(ref)
+        time.sleep(MODIFY_WAIT_AFTER_SECONDS)
+        assert_not_terminal(ref)
+        assert k8s.wait_on_condition(ref, "ACK.ResourceSynced", "True", wait_periods=10)
+        assert_not_terminal(ref)
+
+        vpc_attachment = networkmanager_validator.get_vpc_attachment(attachment_id)
+        assert resources.SubnetArn1 in vpc_attachment["SubnetArns"]
+        assert resources.SubnetArn2 in vpc_attachment["SubnetArns"]
+        assert len(vpc_attachment["SubnetArns"]) == 2
+        assert vpc_attachment["Options"]["DnsSupport"] is True
+        assert k8s.get_resource(ref)["spec"]["tags"] == INITIAL_TAGS
+
         # Update tags only. This must route through TagResource/UntagResource
-        # (the sdk_update_pre_build_request hook) and must NOT call
-        # UpdateVpcAttachment, since that API has no Tags field.
+        # and must not call UpdateVpcAttachment, which has no Tags field.
         updates = {
             "spec": {"tags": [{"key": "updatedtagkey", "value": "updatedtagvalue"}]},
         }
@@ -172,6 +228,8 @@ class TestVPCAttachment:
             expected={"updatedtagkey": "updatedtagvalue"},
             actual=updated_tags,
         )
+        assert k8s.wait_on_condition(ref, "ACK.ResourceSynced", "True", wait_periods=10)
+        assert_not_terminal(ref)
 
         # Remove all user tags; system tags must persist.
         k8s.patch_custom_resource(ref, {"spec": {"tags": []}})
@@ -186,18 +244,5 @@ class TestVPCAttachment:
             expected={},
             actual=remaining_tags,
         )
-
-        # UpdateVpcAttachment models subnet membership as exact additions and
-        # removals. Adding SubnetArn2 must preserve SubnetArn1 rather than
-        # treating the desired list as a blind replacement or re-addition.
-        updates = {
-            "spec": {"subnetARNs": [resources.SubnetArn1, resources.SubnetArn2]},
-        }
-        k8s.patch_custom_resource(ref, updates)
-        time.sleep(MODIFY_WAIT_AFTER_SECONDS)
         assert k8s.wait_on_condition(ref, "ACK.ResourceSynced", "True", wait_periods=10)
-
-        vpc_attachment = networkmanager_validator.get_vpc_attachment(attachment_id)
-        assert resources.SubnetArn1 in vpc_attachment["SubnetArns"]
-        assert resources.SubnetArn2 in vpc_attachment["SubnetArns"]
-        assert len(vpc_attachment["SubnetArns"]) == 2
+        assert_not_terminal(ref)

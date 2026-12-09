@@ -4,7 +4,7 @@
 # not use this file except in compliance with the License. A copy of the
 # License is located at
 #
-# 	 http://aws.amazon.com/apache2.0/
+#	 http://aws.amazon.com/apache2.0/
 #
 # or in the "license" file accompanying this file. This file is distributed
 # on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either
@@ -142,7 +142,9 @@ def service_bootstrap() -> BootstrapResources:
     )
     sts = boto3.client("sts")
 
-    account_id = sts.get_caller_identity()["Account"]
+    caller_identity = sts.get_caller_identity()
+    account_id = caller_identity["Account"]
+    partition = caller_identity["Arn"].split(":")[1]
     region = ec2.meta.region_name
     run_name = f"ack-networkmanager-{uuid.uuid4().hex[:8]}"
     tags = [
@@ -180,7 +182,9 @@ def service_bootstrap() -> BootstrapResources:
             ],
         )
         resources.VpcId = response["Vpc"]["VpcId"]
-        resources.VpcArn = f"arn:aws:ec2:{region}:{account_id}:vpc/{resources.VpcId}"
+        resources.VpcArn = (
+            f"arn:{partition}:ec2:{region}:{account_id}:vpc/{resources.VpcId}"
+        )
         ec2.get_waiter("vpc_available").wait(VpcIds=[resources.VpcId])
         LOGGER.info("Created VPC: %s", resources.VpcId)
 
@@ -211,7 +215,7 @@ def service_bootstrap() -> BootstrapResources:
                 ],
             )
             subnet_id = response["Subnet"]["SubnetId"]
-            subnet_arn = f"arn:aws:ec2:{region}:{account_id}:subnet/{subnet_id}"
+            subnet_arn = response["Subnet"]["SubnetArn"]
             setattr(resources, fields[0], subnet_id)
             setattr(resources, fields[1], subnet_arn)
             LOGGER.info("Created subnet: %s", subnet_id)
