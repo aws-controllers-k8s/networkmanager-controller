@@ -51,9 +51,7 @@ resources:
         template_path: hooks/global_network/sdk_update_pre_build_request.go.tpl
 
   VpcAttachment:
-    # ClientToken carries the smithy.api#idempotencyToken trait; the SDK
-    # middleware auto-fills it with a UUID when nil, so it is an
-    # implementation detail, not a field the CRD should expose.
+    # ClientToken is an idempotency token the SDK fills automatically.
     ignore_idempotency_token: true
     fields:
       CoreNetworkId:
@@ -65,33 +63,25 @@ resources:
         is_read_only: true
       State:
         is_read_only: true
+      Tags:
+        # UpdateVpcAttachment's response omits Attachment.Tags; keep spec.tags.
+        set:
+          - method: Update
+            ignore: from
     hooks:
-      # UpdateVpcAttachmentInput has no Tags field; a tag-only change must
-      # sync through TagResource/UntagResource and short-circuit before
-      # UpdateVpcAttachment is called, mirroring the GlobalNetwork tag-sync
-      # pattern.
+      # UpdateVpcAttachmentInput has no Tags field; sync tags through
+      # TagResource/UntagResource and skip the API call for tag-only changes.
       sdk_update_pre_build_request:
         template_path: hooks/vpc_attachment/sdk_update_pre_build_request.go.tpl
-      # UpdateVpcAttachmentInput models subnet membership as
-      # AddSubnetArns/RemoveSubnetArns, not a field literally named
-      # SubnetArns, so the generator cannot auto-populate it from
-      # Spec.SubnetARNs. Runs after `input` exists so the hook can set the
-      # two fields directly on it.
+      # Subnet changes use AddSubnetArns/RemoveSubnetArns, not SubnetArns.
       sdk_update_post_build_request:
         template_path: hooks/vpc_attachment/sdk_update_post_build_request.go.tpl
-      # The output wrapper flattens Attachment into top-level Status and Tags,
-      # but Options and SubnetArns are siblings of Attachment. Refresh those
-      # mutable Spec fields from GetVpcAttachment so update deltas compare
-      # against AWS state rather than the desired Kubernetes object. Option
-      # members omitted from the CR stay unmanaged instead of adopting service
-      # defaults.
+      # Options and SubnetArns are siblings of Attachment in the output wrapper,
+      # so refresh them from GetVpcAttachment.
       sdk_read_one_post_set_output:
         code: rm.syncVPCAttachmentSpec(ko, resp.VpcAttachment)
-      # DeleteAttachment is asynchronous. Guard a missing generated ID before
-      # building the request, then retain the finalizer until ReadOne confirms
-      # the attachment is absent.
-      sdk_delete_pre_build_request:
-        template_path: hooks/vpc_attachment/sdk_delete_pre_build_request.go.tpl
+      # DeleteAttachment is asynchronous; keep the finalizer until ReadOne
+      # reports the attachment is gone.
       sdk_delete_post_request:
         template_path: hooks/vpc_attachment/sdk_delete_post_request.go.tpl
     exceptions:
@@ -100,27 +90,25 @@ resources:
           code: ResourceNotFoundException
       terminal_codes:
         - ValidationException
-        - AccessDeniedException
     synced:
       when:
       - path: Status.State
         in:
         - AVAILABLE
+    updateable:
+      when:
+      - path: Status.State
+        in:
+        - AVAILABLE
     print:
-      add_age_column: true
-      add_synced_column: true
-      order_by: index
       additional_columns:
       - name: STATE
         json_path: .status.state
         type: string
-        index: 10
       - name: ATTACHMENTID
         json_path: .status.attachmentID
         type: string
-        index: 20
       - name: CORENETWORKID
         json_path: .spec.coreNetworkID
         type: string
-        index: 30
         priority: 1

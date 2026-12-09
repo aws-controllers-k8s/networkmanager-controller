@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"time"
 
 	ackv1alpha1 "github.com/aws-controllers-k8s/runtime/apis/core/v1alpha1"
 	ackcompare "github.com/aws-controllers-k8s/runtime/pkg/compare"
@@ -28,6 +29,7 @@ import (
 	ackerr "github.com/aws-controllers-k8s/runtime/pkg/errors"
 	ackrequeue "github.com/aws-controllers-k8s/runtime/pkg/requeue"
 	ackrtlog "github.com/aws-controllers-k8s/runtime/pkg/runtime/log"
+	ackutil "github.com/aws-controllers-k8s/runtime/pkg/util"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	svcsdk "github.com/aws/aws-sdk-go-v2/service/networkmanager"
 	svcsdktypes "github.com/aws/aws-sdk-go-v2/service/networkmanager/types"
@@ -546,8 +548,7 @@ func (rm *resourceManager) sdkUpdate(
 	defer func() {
 		exit(err)
 	}()
-	// Attachment.ResourceArn identifies the attached VPC, while the tag APIs
-	// require the Network Manager attachment ARN constructed from its ID.
+	// Tag APIs need the attachment ARN; Attachment.ResourceArn is the VPC ARN.
 	if delta.DifferentAt("Spec.Tags") {
 		if arn := rm.attachmentARN(latest.ko.Status.AttachmentID); arn != nil {
 			if err := syncTags(
@@ -559,22 +560,26 @@ func (rm *resourceManager) sdkUpdate(
 		}
 	}
 	if !delta.DifferentExcept("Spec.Tags") {
-		// Only tags changed. UpdateVpcAttachment has no Tags field and must
-		// not be called for a tag-only change.
+		// Tag-only change: UpdateVpcAttachment has no Tags field.
 		return desired, nil
+	}
+
+	if latest.ko.Status.State != nil {
+		if !ackutil.InStrings(*latest.ko.Status.State, []string{"AVAILABLE"}) {
+			return nil, ackrequeue.NeededAfter(
+				fmt.Errorf("resource is in %s state, cannot be updated",
+					*latest.ko.Status.State),
+				time.Duration(30)*time.Second,
+			)
+		}
 	}
 
 	input, err := rm.newUpdateRequestPayload(ctx, desired, delta)
 	if err != nil {
 		return nil, err
 	}
-	// UpdateVpcAttachmentInput models subnet membership as additions and
-	// removals (AddSubnetArns/RemoveSubnetArns), not a full replacement list,
-	// and the field names do not match Spec.SubnetARNs, so the generator
-	// cannot auto-populate them from the resource's desired list. Compute
-	// the exact delta against the latest observed state instead; treating
-	// Spec.SubnetARNs as a full replacement would re-add every subnet on
-	// every reconcile and could race with concurrent membership changes.
+	// UpdateVpcAttachment takes subnet additions and removals, so send the
+	// exact delta against the latest observed subnets.
 	if delta.DifferentAt("Spec.SubnetARNs") {
 		toAdd, toRemove := subnetARNDelta(desired.ko.Spec.SubnetARNs, latest.ko.Spec.SubnetARNs)
 		input.AddSubnetArns = toAdd
@@ -729,22 +734,6 @@ func (rm *resourceManager) sdkUpdate(
 	} else {
 		ko.Status.State = nil
 	}
-	if resp.VpcAttachment.Attachment.Tags != nil {
-		f15 := []*svcapitypes.Tag{}
-		for _, f15iter := range resp.VpcAttachment.Attachment.Tags {
-			f15elem := &svcapitypes.Tag{}
-			if f15iter.Key != nil {
-				f15elem.Key = f15iter.Key
-			}
-			if f15iter.Value != nil {
-				f15elem.Value = f15iter.Value
-			}
-			f15 = append(f15, f15elem)
-		}
-		ko.Spec.Tags = f15
-	} else {
-		ko.Spec.Tags = nil
-	}
 	if resp.VpcAttachment.Attachment.UpdatedAt != nil {
 		ko.Status.UpdatedAt = &metav1.Time{*resp.VpcAttachment.Attachment.UpdatedAt}
 	} else {
@@ -797,12 +786,6 @@ func (rm *resourceManager) sdkDelete(
 	defer func() {
 		exit(err)
 	}()
-	// If CreateVpcAttachment failed before returning an identifier, there is no
-	// AWS attachment to delete and the finalizer can be released.
-	if r.ko.Status.AttachmentID == nil {
-		return nil, nil
-	}
-
 	input, err := rm.newDeleteRequestPayload(r)
 	if err != nil {
 		return nil, err
@@ -811,14 +794,11 @@ func (rm *resourceManager) sdkDelete(
 	_ = resp
 	resp, err = rm.sdkapi.DeleteAttachment(ctx, input)
 	rm.metrics.RecordAPICall("DELETE", "DeleteAttachment", err)
-	// DeleteAttachment can reject a request while a Cloud WAN state transition
-	// is still in progress. Requeue this specific transient validation response;
-	// other validation errors retain their normal terminal behavior.
+	// Requeue when DeleteAttachment rejects a request during a state transition.
 	if err != nil && isAttachmentStateTransitionError(err) {
 		return r, requeueWaitWhileDeleting
 	}
-	// A successful DeleteAttachment call starts an asynchronous transition.
-	// Keep the finalizer until a later ReadOne observes ResourceNotFoundException.
+	// DeleteAttachment is asynchronous; wait for ReadOne to report NotFound.
 	if err == nil {
 		return r, requeueWaitWhileDeleting
 	}
@@ -951,8 +931,7 @@ func (rm *resourceManager) terminalAWSError(err error) bool {
 		return false
 	}
 	switch terminalErr.ErrorCode() {
-	case "ValidationException",
-		"AccessDeniedException":
+	case "ValidationException":
 		return true
 	default:
 		return false

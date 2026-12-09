@@ -1,5 +1,4 @@
-	// Attachment.ResourceArn identifies the attached VPC, while the tag APIs
-	// require the Network Manager attachment ARN constructed from its ID.
+	// Tag APIs need the attachment ARN; Attachment.ResourceArn is the VPC ARN.
 	if delta.DifferentAt("Spec.Tags") {
 		if arn := rm.attachmentARN(latest.ko.Status.AttachmentID); arn != nil {
 			if err := syncTags(
@@ -11,7 +10,6 @@
 		}
 	}
 	if !delta.DifferentExcept("Spec.Tags") {
-		// Only tags changed. UpdateVpcAttachment has no Tags field and must
-		// not be called for a tag-only change.
+		// Tag-only change: UpdateVpcAttachment has no Tags field.
 		return desired, nil
 	}
