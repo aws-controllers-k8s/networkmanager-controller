@@ -15,6 +15,7 @@ import boto3
 import pytest
 
 from acktest.k8s import resource as k8s
+from e2e.bootstrap_resources import NETWORKMANAGER_CONTROL_PLANE_REGION
 
 
 def pytest_addoption(parser):
@@ -49,4 +50,4 @@ def k8s_client():
 
 @pytest.fixture(scope='module')
 def networkmanager_client():
-    return boto3.client('networkmanager')
+    return boto3.client('networkmanager', region_name=NETWORKMANAGER_CONTROL_PLANE_REGION)
